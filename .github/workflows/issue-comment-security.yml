@@ -1,0 +1,198 @@
+name: Issue comment security moderation
+on:
+  issue_comment:
+    types: [created, edited]
+permissions:
+  issues: write
+concurrency:
+  group: issue-security-comment-${{ github.event.comment.id }}
+  cancel-in-progress: false
+jobs:
+  moderate:
+    if: >-
+      github.event.issue.pull_request == null &&
+      github.event.comment.user.type == 'User' &&
+      !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+      (github.repository == 'derekhe/msfs2020-map-enhancement' ||
+       github.repository == 'derekhe/xplane-map-enhancement-release')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Moderate eligible comment
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PYTHON'
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+          from urllib.error import HTTPError, URLError
+          from urllib.request import HTTPRedirectHandler, Request, build_opener
+          
+          REPOS = {"derekhe/msfs2020-map-enhancement", "derekhe/xplane-map-enhancement-release"}
+          TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
+          EXTERNAL = {"NONE", "CONTRIBUTOR", "FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR"}
+          FENCE = re.compile(r"^ {0,3}(?P<fence>\x60{3,}|~{3,})[ \t]*(?:powershell|pwsh|ps1)?[ \t]*\n(?P<code>.*?)^ {0,3}(?P=fence)[ \t]*(?:\n|$)", re.I | re.M | re.S)
+          INVITE = re.compile(r"\b(?:paste|run|execute)\s+(?:this|the following|the command|the script)\b", re.I)
+          CAUTION = re.compile(r"\b(?:do not|don't|never|avoid|malicious|suspicious|scam|phishing|unsafe|warning|example|reported|quoted|ignore|disregard|analysis|demonstration|don't trust)\b", re.I)
+          DIRECT = re.compile(r"^\s*&?\s*(?:iex|Invoke-Expression)\s*\(\s*(?:irm|iwr|Invoke-RestMethod|Invoke-WebRequest)\s+(?:-Uri\s+)?\((?P<target>[^\r\n]{5,350})\)\s*\)\s*;?\s*$", re.I)
+          LITERAL = r"""(?:"[^"\r\n]{0,160}"|'[^'\r\n]{0,160}')"""
+          CONCAT = re.compile(rf"{LITERAL}(?:\s*\+\s*{LITERAL})+")
+          FORMAT = re.compile(rf"(?P<template>{LITERAL})\s+-f\s+{LITERAL}(?:\s*,\s*{LITERAL})*", re.I)
+          DOMAIN_FRAGMENT = re.compile(r"""https?\s*[:{+]|[a-z0-9-]+\s*(?:\{\d+\})?\.(?:[a-z]|\{\d+\})""", re.I)
+          NOTICE = (
+              "Security notice: Please disregard the suspicious comment in this issue that asked you "
+              "to download and run an external script, including copies in GitHub notification emails. "
+              "Do not click its links, download any files, or run its commands. If you already ran "
+              "anything from it, contact your security provider. Use only official project documentation "
+              "and releases.\n\nMap Enhancement support (automated security notice)"
+          )
+          
+          
+          def suspicious(body):
+              if not isinstance(body, str) or len(body) > 16000:
+                  return False
+              body = body.replace("\r\n", "\n")
+              blocks = list(FENCE.finditer(body))
+              # Restrict automatic removal to one standalone fenced command with an explicit invitation.
+              if len(blocks) != 1:
+                  return False
+              block = blocks[0]
+              prose = body[:block.start()] + "\n" + body[block.end():]
+              if CAUTION.search(prose) or re.search(r"^ {0,3}>", prose, re.M):
+                  return False
+              lead = body[:block.start()].strip()
+              if not INVITE.search(lead[-500:]):
+                  return False
+              command = DIRECT.fullmatch(block["code"])
+              if not command:
+                  return False
+              target = command["target"].strip()
+              formatted = FORMAT.fullmatch(target)
+              obfuscated = bool(CONCAT.fullmatch(target) or (formatted and re.search(r"\{\d+\}", formatted["template"])))
+              return obfuscated and bool(DOMAIN_FRAGMENT.search(target))
+          
+          
+          def external(comment):
+              user = comment.get("user") or {}
+              return comment.get("author_association") in EXTERNAL and user.get("type") == "User"
+          
+          
+          def positive_id(value):
+              return type(value) is int and value > 0
+          
+          
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+          
+          
+          class Api:
+              def __init__(self, token):
+                  self.token = token
+                  self.opener = build_opener(NoRedirect())
+          
+              def __call__(self, method, path, data=None):
+                  request = Request(
+                      "https://api.github.com" + path,
+                      data=None if data is None else json.dumps(data).encode(),
+                      headers={"Authorization": "Bearer " + self.token, "Accept": "application/vnd.github+json",
+                               "Content-Type": "application/json", "User-Agent": "map-enhancement-moderation",
+                               "X-GitHub-Api-Version": "2022-11-28"},
+                      method=method,
+                  )
+                  try:
+                      with self.opener.open(request, timeout=15) as response:
+                          body = response.read()
+                          return response.status, json.loads(body) if body else None
+                  except HTTPError as error:
+                      return error.code, None
+                  except (URLError, TimeoutError, ValueError):
+                      return 0, None
+          
+          
+          def existing_notice(api, issue_path, marker):
+              for page in range(1, 51):
+                  status, comments = api("GET", f"{issue_path}/comments?per_page=100&page={page}")
+                  if status != 200 or not isinstance(comments, list):
+                      return None
+                  for comment in comments:
+                      body = comment.get("body") or ""
+                      login = (comment.get("user") or {}).get("login")
+                      if login == "github-actions[bot]" and marker in body:
+                          return True
+                      if comment.get("author_association") in TRUSTED:
+                          equivalent = re.search(r"disregard|ignore|do not", body, re.I)
+                          if (equivalent and re.search(r"external script|suspicious comment", body, re.I)
+                                  and re.search(r"notification|e-?mail", body, re.I)):
+                              return True
+                  if len(comments) < 100:
+                      return False
+              return None
+          
+          
+          def moderate(event, repo, event_name, api):
+              if (event_name != "issue_comment" or repo not in REPOS
+                      or event.get("action") not in {"created", "edited"}
+                      or (event.get("repository") or {}).get("full_name") != repo):
+                  return "skipped"
+              issue, comment = event.get("issue") or {}, event.get("comment") or {}
+              number, comment_id = issue.get("number"), comment.get("id")
+              if ("pull_request" in issue or not positive_id(number) or not positive_id(issue.get("id"))
+                      or not positive_id(comment_id) or not external(comment) or not suspicious(comment.get("body"))):
+                  return "skipped"
+              issue_path = f"/repos/{repo}/issues/{number}"
+              comment_path = f"/repos/{repo}/issues/comments/{comment_id}"
+              issue_url = "https://api.github.com" + issue_path
+              status, live_issue = api("GET", issue_path)
+              if status != 200 or not isinstance(live_issue, dict):
+                  return "issue_check_failed"
+              if ("pull_request" in live_issue or live_issue.get("number") != number
+                      or live_issue.get("id") != issue["id"] or live_issue.get("url") != issue_url):
+                  return "skipped"
+          
+              marker = f"<!-- map-enhancement-security-comment:{comment_id} -->"
+              prior = existing_notice(api, issue_path, marker)
+              status, live = api("GET", comment_path)
+              if status == 404:
+                  return "already_absent"
+              if status != 200 or not isinstance(live, dict):
+                  return "comment_check_failed"
+              if (live.get("id") != comment_id or live.get("issue_url") != issue_url
+                      or not external(live) or (live.get("user") or {}).get("id") != (comment.get("user") or {}).get("id")
+                      or live.get("updated_at") != comment.get("updated_at")
+                      or live.get("body") != comment.get("body") or not suspicious(live.get("body"))):
+                  return "changed_skipped"
+          
+              deleted, _ = api("DELETE", comment_path)
+              checked, _ = api("GET", comment_path)
+              deletion = "deleted" if deleted == 204 and checked == 404 else (
+                  "already_absent" if deleted == 404 and checked == 404 else "deletion_unverified"
+              )
+              if prior is True:
+                  return deletion + ":notice_exists"
+          
+              # Check again immediately before posting; a maintainer may have warned during deletion.
+              current = existing_notice(api, issue_path, marker)
+              if current is True:
+                  return deletion + ":notice_exists"
+              if current is None:
+                  return deletion + ":notice_dedupe_unverified"
+              posted, _ = api("POST", issue_path + "/comments", {"body": NOTICE + "\n\n" + marker})
+              return deletion + (":notice_posted" if posted == 201 else ":notice_unverified")
+          
+          
+          def main():
+              event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+              outcome = moderate(event, os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_EVENT_NAME"],
+                                 Api(os.environ["GH_TOKEN"]))
+              print(outcome)
+              return int("failed" in outcome or "unverified" in outcome)
+          
+          
+          if __name__ == "__main__":
+              sys.exit(main())
+          PYTHON
